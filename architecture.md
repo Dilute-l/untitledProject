@@ -1,247 +1,226 @@
-# Godot 4.7+ 长期项目架构设计
+# Godot 4.7+ 项目架构设计
 
-本文档定义项目在 Godot 4.7+ 上的正式技术架构，覆盖从全局流程编排、局外与战斗数据契约、120 Hz 确定性战斗内核、可扩展 Boss 决策接口，到基于**分层半透明图层叠加 + 硬件场地裁剪（`clip_children`）**的模块化危险区域渲染方案。
+首期在 Windows PC 上用占位素材完成**一场可独立运行、可调参、能分出胜负的 Boss 战**。玩家用键盘或手柄走位，`DemoBoss` 演示 `CrossSpin`。玩家存活至演示结束即获胜，死亡优先判负。
 
-项目以高响应度、强几何可读性的 2D 弹幕 / Boss 战为核心玩法。首期里程碑以纯色几何图层、轻量单形状镂空 Shader 与首个验证 Boss（`CrossSpin`）打通完整战斗闭环；同时在接口层为**多阶段复杂 Boss、重叠时间轴出招、玩家反击机制、异色机制预警、丰富视觉特效及局外养成存档**预留清晰的演进路径，不背负早期原型代码的历史包袱。
+本文描述目标设计。现有工程处于配置阶段，各章节中的接口、场景与性能数字分别是设计契约、目标结构和待测预算。实施顺序见第 18 章。
 
----
+## 1. 项目定位与设计原则
 
-## 1. 整体分层与职责边界
+以团本式几何机制为主，玩家需要在有限时间内读清不同攻击的边界、运动方向和生效时机。大多数招式应让基础构筑从合理起点有无伤解。传统密集弹幕、玩家主动攻击和 Roguelike 构筑在后续迭代加入。
 
-`Game` 作为常驻总控节点，协调平级的**局外模块（Meta）**与**单场战斗模块（Battle）**，跨场景持久存在的数据统一由挂载在根场景下的**常驻服务（Services）**管理。
+- **玩法规则**由战斗内核裁定。视觉大小、帧率、窗口尺寸和特效不能改变判定。正式战斗保持实时，练习和开发调试有独立权限。
+- **内容与框架分开**。Boss 决定何时出招，Pattern 编排一组攻击，Attack 定义具体几何与效果。制作新内容应能复用已有框架。
+- **技术选择允许调整**。120 Hz、裁剪方式和图层顺序先在实机验证。调整时同步更新配置、预算和相关文档。
+- **工具复用实战逻辑**。招式实验场、输入回放和无头测试使用同一模拟入口。首期限定本地单机环境。
+
+## 2. 开发范围与优先级
+
+| 等级 | 交付边界 | 内容 |
+| --- | --- | --- |
+| P0 · 首期实现 | 可运行、可验收 | 单场战斗、三种几何原语、组合招式、演示 Boss、占位表现、实时菜单、练习重开、招式调参和轻量验证 |
+| P1 · 保留扩展边界 | 确定数据归属和调用方向，有需求再写实现 | 多实体与角色、自动锁定攻击、动态效果、复杂招式、衍生攻击、独立弹幕运行方式、自定义视图、拖拽编辑 |
+| P2 · 等待设计 | 记录意图，暂不锁定结构 | Meta 内的冒险流程、奖励与局外成长、角色内容、中途存档及恢复策略 |
+
+首期美术全部用占位符。保留背景贴图入口、可辨认的判定点、预警、激光、反馈与基础 HUD。正式贴图、动画与特效制作另排期。P1、P2 不要求建立空目录、占位基类或预制服务。暂不考虑联机、Mod、移动端与 Web。
+
+## 3. 整体架构与依赖关系
+
+`Game` 常驻，协调平级的 `Meta` 和 `Battle`。未来整局冒险的状态保存在 Meta 内部，可独立于其 UI 存活。战斗只能通过配置和结果与外界交换玩法数据。
 
 ```mermaid
 flowchart TD
-    G["Game 总控制"] --> M["Meta 局外模块：菜单、选关、配装、结算"]
-    G --> B["Battle 单场战斗"]
-    G --> S["Services 常驻服务：进度、配置、存档"]
-    B --> I["InputCollector 输入采样"]
-    B --> C["BattleSimulation 单场逻辑内核"]
-    I -->|PlayerInputFrame| C
-    C --> P["BattleState 玩家、实体与战斗统计"]
-    C --> A["AttackManager 攻击推进与碰撞查询"]
-    C --> BC["BossController 各 Boss 独立决策"]
-    C -->|快照、事件、结果| B
-    B --> V["View 场地、角色、危险区域与 HUD"]
+    G["Game · 场景协调"] --> M["Meta · 流程与构筑"]
+    G --> B["Battle · 单场调度"]
+    G --> S["Services · 设置与持久化"]
+    G --> E["EventBus · 应用通知"]
+    B --> I["InputCollector"]
+    I -->|PlayerInputFrame| C["BattleSimulation"]
+    B -->|step| C
+    C --> P["BattleState · 运行状态"]
+    C --> BC["BossController · 遭遇决策"]
+    BC -->|招式请求| T["Pattern · 组合与时序"]
+    T -->|AttackRequest| A["AttackManager"]
+    A -->|接触记录| C
+    C -->|按需快照与有序事件| B
+    B --> V["View · 场地、攻击、角色与 HUD"]
 ```
 
-| 层级 | 核心职责 | 对外交互契约 |
+图中请求和接触记录由内核调度传递。各层只修改自己持有的运行状态，不能直接改写其他层的容器。
+
+| 模块 | 拥有的数据与决策 | 生命周期 |
 | --- | --- | --- |
-| `Game` | 启动引导、场景切换、实时战斗菜单开关、战斗结果接管与存档触发 | 提供 `start_battle`、`restart_battle`、`return_to_meta` 等控制入口 |
-| `Meta`（局外） | 展示进度、选关、构筑配装、结算展示 | 向上发出 `battle_requested(selection)` 等意图信号 |
-| `Services` | 维护玩家档案、解锁与奖励计算、读写存档与全局设置 | 接收只读查询与 `BattleResult` 结算，绝不直接耦合战斗节点 |
-| `Battle`（场景） | 采集或回放输入、调度物理步、同步表现、通知 `Game` | 持有单局 `BattleSimulation`，对外保留 `configure`、`start`、`finished` |
-| `BattleSimulation`（内核） | 按固定顺序更新实体、攻击、伤害和现有胜负判定，驱动 Boss 决策 | `initialize(config)` 初始化，`step(input_frame)` 推进一个 tick，返回快照、有序事件和可选结果 |
-| `BattleState` | 保存当前 tick、玩家与实体状态、统计、随机流和运行状态 | 内核独占写入，外部只读快照 |
-| `BossController` | 各 Boss 自行管理阶段、计时和招式选择 | 实现 `BossBase.tick(context)`，返回攻击请求与清场指令 |
-| `AttackManager` | 管理攻击实例、推进阶段、查询碰撞和维护命中冷却 | 按稳定 ID 提供接触记录和攻击姿态，伤害由内核统一结算 |
-| `View`（表现层） | 绘制角色、半透明攻击、指示和 HUD | 消费 `VisualSnapshot`、`AttackVisualStyle` 和一次性表现事件 |
+| Game / Services | 场景状态、设置，未来的档案与存档服务 | 应用 |
+| Meta | 下一步玩法、未来的整局构筑、冒险状态与奖励选择 | 跨场战斗，界面可卸载 |
+| Battle | 输入采集、内核实例、待播放事件、视图、终局通知 | 一场战斗至离开结算画面 |
+| BattleSimulation | 玩家和实体、模拟时间、随机流、伤害、胜负与统计 | 一场模拟 |
+| BossController | 阶段、招式选择、转场策略 | 一场遭遇 |
+| Pattern / Attack | 本次招式的局部状态、每条攻击的姿态与接触记录 | 每次生成独立分配 |
 
-单场战斗结束后，`Game` 可直接销毁整棵 `Battle` 子树回收内存，常驻服务不受影响。子场景不硬编码查找父节点或全局菜单，符合 Godot 官方推荐的[场景组织原则](https://docs.godotengine.org/en/stable/tutorials/best_practices/scene_organization.html)。
+## 4. Game 与全局服务
 
----
-
-## 2. 场景树组织与引擎工程配置
-
-### 2.1 常驻根场景（`game.tscn`）
-
-项目主场景固定为 `game.tscn`，运行期间常驻内存，业务场景仅在 `SceneHost` 容器内按需挂载与替换：
+### 4.1 根场景与状态
 
 ```text
-Game                           Node (game.gd)
-├─ Services                    Node
-│  ├─ ProfileService           Node，玩家档案、解锁与奖励结算规则
-│  ├─ SettingsService          Node，分辨率、音量、键位等偏好设置
-│  └─ SaveService              Node，版本化存档序列化与原子读写
-├─ SceneHost                   Node
-│  └─ Meta 或 Battle           按需实例化，同一时刻只挂载一个业务主场景
-└─ GlobalOverlay               CanvasLayer，战斗内实时系统菜单浮层与转场遮罩
+Game (game.tscn)
+├─ EventBus                 应用级通知
+├─ Services
+│  ├─ SettingsService       显示、音量、键位
+│  ├─ ProfileService        后续接入档案与解锁
+│  └─ SaveService           后续接入版本化存档
+├─ SceneHost                按需挂载 Meta 界面或 Battle
+└─ GlobalOverlay            实时菜单、转场遮罩、结算和诊断浮层
 ```
 
-- **克制使用 Autoload**：核心业务服务挂在 `Game/Services` 下显式注入，避免全局单例隐式耦合导致单场景测试困难。仅真正横跨全局的工具层（如开发期 MCP 调试桥接或未来的全局音效池）才考虑 [Autoload](https://docs.godotengine.org/en/stable/tutorials/scripting/singletons_autoload.html)。
-- **首期开发直通入口**：在 `Meta` 尚未实装前，`Game` 启动后可直接按默认配置进入 `Battle` 场景。
+`BOOT` 初始化设置，进入 `META` 或开发直通入口。`SWITCHING` 期间屏蔽重复请求。`BATTLE` 接收战斗意图。`RESULT` 展示终局，保留最终画面。Meta 未实装时，F5 可直达演示战，结算后提供练习入口或退出。
 
-### 2.2 战斗子场景（`battle.tscn`）与视口缩放
+### 4.2 请求、通知和依赖
 
-```text
-Battle                         Node2D (battle.gd)
-├─ Arena                       Node2D，逻辑场地根节点，负责等比缩放与屏幕居中
-│  ├─ ArenaClipSurface         ColorRect，场地底色画布（开启 clip_children = CLIP_CHILDREN_AND_DRAW）
-│  │  ├─ WarningLayer          Node2D，处于预警/停顿期的半透明攻击视图（硬件 Alpha 自然叠深）
-│  │  └─ ImpactLayer           Node2D，处于爆发与收尾期的攻击视图（层级压在所有预警之上）
-│  ├─ ArenaBorder              Node2D，独立于裁剪层之外的清晰场地边框
-│  ├─ Entities                 Node2D，场地内实体层（预留 Boss 受击本体、掩体、交互物）
-│  ├─ Indicators               Node2D，绘制移动方向箭头、旋转支点/弧线与 F1 调试框
-│  └─ PlayerView               Node2D，绘制主角与受击反馈
-├─ BattleHUD                   CanvasLayer，玩家血量、Boss 血条、阶段名与战斗提示
-├─ InputCollector              Node，采集实机输入并处理失焦
-└─ AttackViewDirector          Node，根据快照更新两层攻击视图
-```
+- **请求**通过局部信号或直接调用传递。`Game` 校验当前状态并执行切换。Meta 决定奖励、路线和下一场内容。退出前必须完成的保存由调用方显式等待。
+- **通知**通过 Game 持有的 `GameEventBus` 向订阅者广播。示例为 `game_initialized`、`main_menu_entered`、`battle_entered(battle_id)`、`battle_exited(battle_id)`、`settings_changed`、`game_quitting`。进入通知在切换成功后发出，退出通知在结束进程前发出。
+- **依赖**用配置、构造参数或成员引用传递。业务系统不注册为 Autoload，不引入服务定位器。战斗判伤与招式执行不依赖 EventBus 或任何应用节点。
 
-`Battle` 通过成员变量持有 `BattleSimulation`。内核、`BattleState`、`AttackManager` 和各 Boss 的决策脚本使用 `RefCounted`，不挂入场景树，不访问 `Node`、全局输入、系统时钟或渲染 API。测试可直接创建内核并注入输入帧。
+### 4.3 实例化与销毁
 
-- **窗口分辨率与逻辑场地解耦**：
-  - 项目基准视口设为 `1920×1080`（拉伸模式 `canvas_items` + `expand`），保证主菜单、养成界面与 `BattleHUD` 拥有充裕的标准排版空间。
-  - `Arena` 内部采用宽敞的独立**逻辑坐标系**：默认场地尺寸放大为 **`1600×800`**（`2:1` 规整比例，左上角 `(0, 0)`，中心点 `(800, 400)`，支持由 `BattleConfig.arena_size` 按特殊关卡覆盖）。在 `1920×1080` 基准分辨率下，`1600×800` 既提供了充足的纵向与横向走位纵深，又在左右各留出 `160 px`、上下各留出 `140 px` 的干净边距用于摆放顶部 Boss 血条与底部玩家状态 HUD。
-  - `Battle` 监听窗口尺寸变化，计算等比缩放系数并将 `Arena` 居中摆放。无论外部窗口如何拉伸或切换分辨率，内部碰撞判定与几何尺度绝对恒定。
-- **渲染器与工程参数约定**：
-  - **物理步长**：`physics/common/physics_ticks_per_second = 120`。
-  - **防卡顿追赶上限**：`physics/common/max_physics_steps_per_frame = 24`（允许最多追赶 `0.2s` 逻辑帧，避免偶发掉帧时立刻陷入慢动作，同时防止极端卡死螺旋）。
-  - **后台调度**：目标配置为 `application/run/low_processor_mode = false`。固定步长定义游戏时间，实际后台执行频率受系统调度影响。
-  - **渲染后端**：首期沿用 `Forward+`。在目标设备上测量透明叠加、裁剪和绘制开销后，再决定是否开启 HDR、辉光或调整渲染路径。
+1. Game 取得只读 `BattleConfig`，通过 `PackedScene.instantiate()` 实例化 Battle。
+2. 挂载前调用 `configure(config)`，此时只保存配置。连接 `finished`、`restart_requested` 和 `leave_requested` 等局部信号。
+3. 加入 `SceneHost`，子树就绪后由 Game 调用一次 `start()`，初始化内核并提交初始快照。
+4. F6 单独运行 `battle.tscn` 时，缺少外部配置才使用开发默认值自举。已注入配置的实例不得重复启动。
+5. 终局只提交一次结果。离开或练习重开时释放整棵 Battle 子树，重新挑战创建全新实例。常驻服务和 Meta 数据保留。
 
-### 2.3 场景切换生命周期与 F6 单场景调试约定
-
-`Game` 通过 `PackedScene.instantiate()` 手动管理 `SceneHost` 子节点（参见[手动切换场景](https://docs.godotengine.org/en/stable/tutorials/scripting/change_scenes_manually.html)）。标准开战四步流程：
-
-1. **构建配置**：结合局外选关与角色构筑，组装不可变的 `BattleConfig`（含本次唯一 `run_id` 与确定好的随机种子 `seed`）。
-2. **注入配置**：实例化 `Battle`，先调用 `battle.configure(config)` 暂存配置（此时不访问尚未 `_ready` 的子节点）。
-3. **挂载与连线**：连接 `finished`、`restart_requested`、`leave_requested` 信号，加入 `SceneHost` 触发子树 `_ready()`。
-4. **正式启动**：`battle.start()` 创建内核并调用 `simulation.initialize(config)`，初始化玩家、攻击管理器、随机流与 Boss，提交初始快照。
-
-**F6 单场景开箱即调约定**：日常调优 Boss 弹幕时，直接按 `F6` 单独运行 `battle.tscn` 效率最高。`Battle._ready()` 会检查自身是否已被外部 `configure()`：若未注入，则自动生成一份默认开发 `BattleConfig` 完成自举并立即 `start()`。
-
----
-
-## 3. 全局流程、实时战斗菜单与后台运行规则
-
-### 3.1 `Game` 宏观状态机
-
-| 状态 | 行为定义 |
-| --- | --- |
-| `BOOT` | 加载玩家设置与存档，决定进入 `META` 或开发直通 `BATTLE` |
-| `META` | 处于局外界面，响应选关、配装与开战请求 |
-| `SWITCHING` | 场景异步卸载/装载过渡期，屏蔽一切重复切场输入 |
-| `BATTLE` | 战斗实时进行中，响应快捷重开、实时系统浮层菜单与主动放弃退出 |
-| `RESULT` | 收到 `BattleResult` 并完成存盘结算，展示结算面板或等待快捷重开 |
-
-- **防重复结算保证**：`Battle` 内部设单次触发锁，确保每局 `finished(result)` 最多发出一次；`Game` 对回放仅展示结果。对实机对局，`Game` 与 `ProfileService` 同时按 `run_id` 幂等校验，杜绝重复发放奖励。
-- **同种子快捷重开 vs 新开一局**：`restart_battle()` 生成新 `run_id`，但默认沿用当前 `seed` 以便开发者复现招式或支持练习模式；从局外正式新开一局则重新抽取 `seed`。
-
-### 3.2 战斗禁停原则、后台持续运行与实时菜单浮层
-
-高密度弹幕与几何预警的**限时瞬时读招压力**是核心玩法难度的一部分（能否停下画面观察箭头与安全区会彻底改变机制难度）。因此项目取消传统单机游戏的“冻结式战斗暂停”，改为与类魂 / 团本躲避游戏一致的实时规则：
-
-1. **正式战斗禁止冻结画面**：
-   - `BATTLE` 运行期间不设冻结战场的暂停键，**不调用 `SceneTree.paused = true`**。
-   - 玩家按 `Esc` 仅在 `GlobalOverlay` 上开关半透明的**实时快捷系统菜单（Live Menu Overlay）**（提供“立即重开 / 放弃本局返回局外 / 基础音量调节”）。菜单展开期间，**底层 `Battle` 的 120 Hz 弹幕推进、旋转扫掠与伤害判定照常实时运行**，不给玩家停表读招的空间。
-2. **切屏与失焦后台继续运行**：
-   - 切屏、失焦或最小化时，游戏不主动暂停。恢复调度后每帧最多执行 24 个固定步，超出预算时允许游戏时间落后于现实时间。禁止用大步长跨过攻击判定，也不按挂起时长一次性补扣血量。
-   - 窗口失焦期间，`InputCollector` 将主角移动输入归零（避免按键松开事件丢失导致角色在后台一直朝单方向撞墙），待窗口重新获焦后立刻恢复实时响应。
-3. **开发调试冻结与正式玩法严格隔离**：
-   - 仅在 `BattleConfig.allow_debug_freeze == true`（仅限开发者 `F6` 单跑调优几何像素，或未来专门标记为不计成绩的拆招沙盒）时，才允许通过调试快捷键冻结逻辑帧步进；正式 `BOSS_FIGHT` 模式从配置构建层强制锁死为 `false`。
-   - 局部 Shader 中的动态表现（如充能进度、消散衰减）统一由逻辑帧算出的 `phase_progress` 驱动，**不使用内置 `TIME`**，确保终局死亡定格画面、自动化测试截帧与开发期单步调试完全确定可控。
-
----
-
-## 4. 局外与战斗的数据契约
+## 5. Meta 与 Battle 数据契约
 
 ```mermaid
 sequenceDiagram
-    participant M as Meta 局外场景
-    participant G as Game 总控
-    participant S as Services 服务层
-    participant B as Battle 战斗场景
-    M->>G: battle_requested(selection)
-    G->>S: 查询角色构筑、属性加成与关卡定义
-    G->>B: configure(BattleConfig) -> add_child -> start()
-    B-->>G: finished(BattleResult)（单次幂等）
-    G->>S: 按 run_id 结算奖励并持久化
-    G->>M: 切换结算面板或返回选关页
+    participant M as Meta
+    participant G as Game
+    participant B as Battle
+    M->>G: battle_requested(config)
+    G->>B: configure(config)
+    G->>B: 挂载后 start()
+    B-->>G: finished(result)
+    G->>G: 展示终局，按 battle_id 防重
+    G-->>M: 交回本场结果
+    M->>M: 应用变化并决定后续流程
 ```
 
-### 4.1 `BattleConfig`（入场只读契约）
+首期可由开发入口构造同一份配置。未来 Meta 在入场前把角色、遗物和构筑折算成属性与效果，战斗期间仅操作本场副本。消耗与带出状态在结果中返回，Battle 无权写档、发奖励或读取冒险路线。
 
-`BattleConfig` 继承 `RefCounted`，只承载纯数据与只读 `Resource` 引用，所有局外养成/装备加成在入场前预先折算完毕：
+### 5.1 入场配置 BattleConfig
 
-| 字段 | 类型 / 含义 |
+| 字段 | 契约 |
 | --- | --- |
-| `run_id` | `StringName` / `int`，本局唯一流水号 |
-| `mode` | `DEMO`（无限循环练习）或 `BOSS_FIGHT`（正式 Boss 讨伐） |
-| `boss_definition` | 只读 `BossDefinition`，含 Boss ID、决策脚本标识、该 Boss 自定义参数与场地覆写 |
-| `arena_size` | `Vector2`，逻辑场地宽高，默认 `Vector2(1600, 800)` |
-| `player_stats` | `PlayerStats`（判定半径、最大生命、常规移速、精细慢速、受击无敌帧时长等） |
-| `player_effects` | 入场携带的护盾、减伤、擦弹回能或主动技能配置列表 |
-| `seed` | `int`，本局确定性随机种子 |
-| `allow_debug_freeze` | `bool`，是否允许开发期帧冻结调试（正式 `BOSS_FIGHT` 强制为 `false`） |
+| `battle_id` | 一次战斗唯一标识。每次练习重开都换新 ID |
+| `run_id` | 可选的整局冒险标识，由未来 Meta 提供。多场战斗可以共享 |
+| `mode` | `DEMO` 有限演示、`PRACTICE` 练习、`BOSS_FIGHT` 正式战斗。调试权限另行校验 |
+| `boss_definition` / `arena_size` | 只读 Boss 配置与逻辑场地尺寸，默认 `Vector2(1600, 800)` |
+| `player_stats` | 本场初始基础属性。未来按需传入初始生命和 `player_effects` |
+| `seed` | 本场逻辑随机种子。正式新开抽新种子，练习默认复用 |
+| `allow_debug_freeze` | 仅开发入口或独立实验场可开启，正式战斗固定关闭 |
 
-### 4.2 `BattleResult`（出场结算数据包）
+### 5.2 出场结果 BattleResult
 
-独立于 `Battle` 节点生命周期的 `RefCounted` 结果对象：
-
-| 字段 | 含义 |
+| 数据 | 含义 |
 | --- | --- |
-| `run_id` / `boss_id` / `seed` | 战斗溯源与回放复现标识 |
-| `outcome` | `VICTORY`、`DEFEAT` 或 `ABORTED` |
-| `elapsed_ticks` | 实际经历的 120 Hz 逻辑帧数 |
-| `damage_taken` / `hit_count` | 玩家实际损失的生命值总和 / 造成生命损失的事件数 |
-| `contact_count` / `blocked_count` | 玩家通过攻击冷却检查的接触次数 / 其中被无敌、格挡或完全吸收抵消的次数 |
-| `resolved_attacks` / `dodged_attacks` | 对玩家进入生效期的攻击数 / 全判定窗口内从未接触玩家的攻击数 |
-| `boss_hp_remaining_ratio` | 结束时 Boss 剩余血量比例（供进度统计与评价评级使用） |
+| `battle_id`、可选 `run_id`、`boss_id`、`seed` | 结果归属与问题复现 |
+| `end_reason` | `VICTORY`、`DEFEAT`、`ABANDONED`、`RESTARTED`，重开仅练习可用 |
+| `elapsed_ticks`、`boss_hp_remaining_ratio` | 实际战斗时长与 Boss 剩余血量比例 |
+| `damage_taken`、`hit_count` | 玩家实际损失的生命与实际扣血次数 |
+| `contact_count`、`blocked_count` | 通过攻击间隔检查的接触数、其中被防御完全挡下的次数 |
+| `resolved_attacks`、`dodged_attacks` | 已进入爆发的敌方攻击数、完整判定窗口内从未触碰玩家的攻击数 |
+| 后续带出数据 | 玩家剩余生命、消耗的效果与其他允许跨场保留的状态变化，按策划需求补充 |
 
-### 4.3 静态 `Resource` 与运行时状态严格分离
+结果对象不持有场景节点。Game 拒收旧实例的迟到通知，未来 Meta 按 `battle_id` 幂等应用结果，避免同一冒险的第二场战斗被误判为重复。放弃与重开无通关奖励，演示、练习、回放和工具不写正式进度。
 
-所有可在编辑器 Inspector 调参并落盘为 `.tres` 的配置（如 `BossDefinition`、`AttackVisualStyle`、`MotionSegment`）均继承 `Resource`，战斗运行期间**一律视为只读共享资产**，严禁原地修改属性。所有随时间变化的计时器、坐标、随机数发生器（`RandomNumberGenerator`）和命中冷却表均在开战或生成实例时独立分配。
+## 6. 战斗内核与确定性模拟
 
-### 4.4 独立随机流与回放契约
+### 6.1 时间和状态
 
-复现范围限定在相同游戏与模拟版本、运行环境、逻辑配置、种子和逐 tick 输入下。跨平台逐位一致性暂不承诺。同种子重开只复用随机序列初态，玩家走位仍可改变 Boss 后续决策。
+首期使用静态类型 GDScript。`BattleSimulation`、`BattleState`、Boss、Pattern 和攻击运行时使用 `RefCounted`，脱离场景树运行。内核不访问 Node、系统时钟、全局输入或渲染 API。`.tres` 资源在战斗中共享只读，计时器、位置、冷却表与随机状态逐实例分配。
 
-- **随机流**。用固定且版本化的派生算法，分别从 `seed` 和固定标签 `boss`、`attack`、`visual`、`reward` 生成子种子。禁止按模块初始化顺序从同一发生器取种子。内核只管理 Boss 决策和攻击随机流，表现层和局外服务各管自己的随机流。新增粒子或抽取奖励不能改变下一波招式。
-- **记录**。`ReplayData` 保存 `game_version`、`simulation_version`、`config_hash`、可恢复的逻辑配置、`seed`、`input_frames`、`end_tick` 和结束原因。配置包含实际生效的角色属性与 Boss 参数，排除 `run_id` 和纯表现设置。保存每个 tick 真正送入 `step` 的输入值，包含失焦归零结果。主动放弃或重开另记发生在哪个 tick 之后。
-- **回放**。校验版本和配置后，使用全新内核按序注入输入，按记录的边界重现外部终止。版本或配置不匹配时拒绝确定性验证。回放不发放奖励、不写入进度。
-- **校验**。每 120 tick 及终局按稳定字段和 ID 顺序计算 `state_checksums`，覆盖玩家、Boss 私有状态、攻击阶段与姿态、冷却、统计及两条逻辑随机流状态。出现分歧时报告首个不一致的检查点，排除视觉状态和节点实例 ID。
+`Battle._physics_process()` 每次调用一次 `step(input_frame)`。模拟频率集中配置，首期取 120 Hz。策划和编辑器使用秒，加载时统一按 `round(seconds × tick_rate)` 换算为整数 tick，校验非负值及各阶段的最小时长。运行期间不累计浮点秒数。
 
----
+| 工程参数 | 首期目标 |
+| --- | --- |
+| `physics/common/physics_ticks_per_second` | 120 |
+| `physics/common/max_physics_steps_per_frame` | 24，按当前频率每渲染帧最多追赶 0.2 秒 |
+| `application/run/low_processor_mode` | `false`，实际后台执行频率受系统调度影响 |
 
-## 5. 120 Hz 确定性战斗内核与攻击系统
+### 6.2 单步顺序
 
-### 5.1 逻辑步进与渲染提交彻底分离
+1. 保存玩家起点，应用本步输入与场地约束，得到终点。按当前 tick 读取有效属性。
+2. 推进现有攻击的生命周期与运动，保存本步判定区间、起止姿态和阶段事件。刚结束的攻击仍需完成最后一个区间的判定。
+3. 批量收集几何接触，按第 8 章统一结算伤害与统计，发出逻辑事件。先处理窗口结束与攻击结束，再更新招式完成状态。
+4. 检查胜负。玩家死亡优先，玩家与 Boss 同 tick 死亡时判负。已终局则跳过决策，丢弃待生成请求。
+5. 尚未终局时调用 Boss 决策，处理清场和自毁请求。自毁由内核执行并再次检查胜负。仍在战斗时推进招式逻辑，合并有效生成请求，按稳定顺序分配 ID。新攻击从下一 tick 开始计时。
+6. 返回有序表现事件和可选结果。终局后停止采集输入与步进，结果永久锁定。
 
-`Battle._physics_process()` 是实机战斗唯一的物理步入口，每次调用 `simulation.step(input_frame)` 一次。以 120 Hz 整数 tick 记录阶段、冷却和无敌时长。无头测试和回放可以绕过场景调度，按相同接口连续步进。
+`GameplayEvent` 在内核按确定顺序分发。减伤、免死等判定前效果必须在相应的结算步骤执行。`PresentationEvent` 只驱动音效、粒子或画面反馈，消费时机对模拟无影响。
 
-**单个逻辑 tick 的执行顺序**
+### 6.3 按需快照
 
-1. 保存玩家起点，应用输入与场地约束，得到本步终点。
-2. 推进现有攻击的生命周期，求出当前有效区间及起止姿态，收集阶段事件。
-3. 批量查询接触，按第 5.3 节的顺序结算伤害、冷却和统计。
-4. 清理结束的攻击，在内核内检查玩家阵亡或 Boss 击破。若已终局，锁定结果并跳过第 5 步。
-5. 向 `BossController.tick(context)` 传入只读战场快照。先执行清场，再按返回顺序分配递增的 `attack_id`，新攻击从下一 tick 开始计时。
-6. 固化本步 `VisualSnapshot` 和有序事件，连同可选 `BattleResult` 一起返回。终局后停止步进，不再采集新输入或重复结算。
+`step()` 不复制整场视觉数据。`Battle._process()` 有新状态时每帧最多调用一次 `build_visual_snapshot()`，更新视图和 HUD，再按次序消费本帧积累的事件。首期绘制最近一次完整状态，玩家、激光和指示器使用同一时间基准，暂不开插值或预测。
 
-**渲染与结束通知**
+多步追赶可以合并画面，不能漏播或重复受击。短暂爆发即使在两个渲染帧之间结束，也可凭事件还原反馈。终局单独保证最终快照先提交，事件派发后单次发出 `finished(result)`。无头调用者可直接读取结果。
 
-`Battle` 保存最新快照，将每步事件按顺序排队。`_process()` 每帧最多更新一次视图和 HUD，再依次派发积累的事件。追赶多个 tick 时可合并画面，不能丢失或重复播放受击事件。
+### 6.4 随机流
 
-终局帧使用最终快照，跳过插值。视图更新和事件派发完成后，`Battle` 才单次发出 `finished(result)`。若需展示死亡定格，`Game` 保留子树至该帧绘制完成后再切场。无头调用者直接读取结果，无需等待渲染。
+在相同游戏版本、模拟版本、运行环境、逻辑配置、种子和逐 tick 输入下追求可复现性。跨平台逐位一致和跨版本兼容不在当前范围内。
 
-### 5.2 输入抽离（无头测试与录像回放基石）
+用固定、可版本化的派生算法，从本场种子、职责标签和稳定实例标识生成 Boss、各 Pattern 及按需创建的攻击随机流。避免按模块初始化顺序抽种子。表现与 Meta 分别管理自己的随机流。新增粒子、切换显示选项或抽取局外奖励不能改变 Boss 决策。
 
-内核只接收结构化的 `PlayerInputFrame`。实机、测试和回放共用同一输入格式。
+## 7. 实体与玩家属性
 
-```gdscript
-class_name PlayerInputFrame
-extends RefCounted
+| 对象 | 职责 |
+| --- | --- |
+| `CharacterDefinition` | P1，多角色的基础数值与初始能力 |
+| `PlayerStats` | 本场基础值，包括最大生命、移动速度、精细移速、受击半径与无敌时长。P0 可直接构造 |
+| `PlayerState` | 当前生命、上一步与当前坐标、无敌截止 tick 等可变状态 |
+| 有效属性 | P1，基于入场数值和战中效果计算。明确叠加、移除和生效时点 |
 
-var move_dir: Vector2 = Vector2.ZERO # 已做 length <= 1 归一化，防止斜向超速
-var is_slow: bool = false            # 精细慢速移动
-var actions: int = 0                 # 位掩码：预留冲刺、反击、技能键位
-```
+首期单玩家、单场外 Boss。玩家圆心约束在矩形场地向内缩进受击半径后的范围。动态实体可互相穿过。贴图可以大于受击圆，精细移动时突出核心判定点。场地缩小、坍塌等优先用危险区域表达。
 
-实机运行时由 `InputCollector` 从 Godot `InputMap` 采样填充；自动化测试或回放模式下可直接注入合成的 `PlayerInputFrame` 序列，在 `--headless` 无窗口环境下高速跑完数千帧战斗回归测试。
+后续通过稳定 `entity_id` 支持一个控制器对应零个、一个或多个场内实体，包括固定本体、移动本体、多部位和共享血量。未来玩家主动攻击优先自动锁定，敌我共享攻击定义、几何和结算，通过来源、阵营和目标过滤区分。规则强化、几何属性变化与连锁效果按需接入逻辑事件，保留基础移动能力下的可解性检查。
 
-### 5.3 同一 tick 的接触与受击结算
+## 8. 几何碰撞与伤害结算
+
+### 8.1 几何原语
+
+| 原语类型 (`ShapeType`) | 首期状态 | 核心几何参数 | 说明 |
+| --- | --- | --- | --- |
+| `HALF_PLANE` (`0`) | **P0** | 归一化直线 $(a,b,c)$ + 正负侧 `side ∈ {+1, -1}` | 半屏 / 斜切场地封锁 |
+| `CIRCLE` (`1`) | **P0** | 圆心 $(cx, cy)$、半径 $R$ + 内外反转 `invert ∈ {+1, -1}` | `invert = -1` 表示圈外危险，玩家受击圆完全落入安全圆才免伤。`invert = +1` 表示圆内爆炸 |
+| `INFINITE_LINE` (`2`) | **P0** | 归一化直线 $(a,b,c)$、完整宽度 $W$，支点和角速度由运动配置提供 | 静态平移激光与持续旋转激光在表现侧共用同一类长条光束 `BeamAttackView` |
+| `BOX_BEAM` (`3`) | 预留扩展 | 中心 $(cx, cy)$、朝向 $(\cos\theta, \sin\theta)$、半长、半宽 | 有限长度激光、矩形砸地、冲锋路径 |
+| `RING` (`4`) | 预留扩展 | 圆心 $(cx, cy)$、外半径 $R_{out}$、内半径 $R_{in}$ | 扩散震荡波、环形安全带 |
+| `SECTOR` (`5`) | 预留扩展 | 顶点 $(cx, cy)$、朝向角、半径 $R$、张角 $\alpha$ | Boss 扇形顺劈、锥形吐息 |
+
+设玩家圆心为 $p=(x,y)$，半径为 $r$。归一化直线满足 $a^2+b^2=1$，有符号距离 $d=ax+by+c$。`HALF_PLANE` 取 `side` 指向的半侧为危险区，满足 $\mathrm{side}\cdot d\ge -r$ 即接触。直线带满足 $|d|\le W/2+r$ 即接触。圆心距为 $D$ 时，圆内危险的条件为 $D\le R+r$，圈外危险的条件为 $D+r>R$。
+
+### 8.2 同步扫掠与误差
+
+首期使用 `Vector2` 和标量运算。`ImplicitLine` 保存归一化直线系数，`BattleGeometry` 提供纯函数判定。拒绝零法向量。先在默认场地验证边界误差，发现精度不足后再局部提高精度。危险带外缘相切算接触，安全圆内切视为完全包含。
+
+**玩家与激光共用一个时间参数**。设 `u ∈ [0, 1]`，玩家圆心沿 `p(u) = p0 + u·(p1 − p0)` 移动，判定距离 `h = W/2 + 玩家半径`。连续判定要求存在同一时刻使圆心到激光中心线的距离不超过 `h`。
+
+- **静止或匀速平移**。法向不变，计算两端相对各自时刻中心线的有符号距离 `d0`、`d1`。区间 `[min(d0,d1), max(d0,d1)]` 与 `[−h,h]` 相交即命中，可检测单步穿越。
+- **固定支点旋转**。支点为 `q`，单位法向为 `n(u)`，角度取 `θ0 + u·Δθ`。保留带符号的实际转角 `Δθ`（弧度），不从两端直线反推最短转角。判定函数为 `f(u) = abs(n(u) · (p(u) − q))`。CrossSpin 每步转 1.5°，60 步累计 90°。
+- **旋转区间细分**。取变化率上界 `L = length(p1 − p0) + abs(Δθ) · max(length(p0 − q), length(p1 − q))`。对子区间 `[a,b]` 取中点 `m` 和误差界 `E = L·(b−a)/2`。任一端点或中点满足 `f ≤ h` 即命中。若 `f(m) − E > h` 则整段安全，其余区间在 `E > ε` 且深度允许时按时间顺序二分。若 `E ≤ ε` 仍无采样点证实命中，该子区间按安全处理，继续检查其他子区间。达到深度上限仍无法确认时同样偏向玩家，调试时记录超限。
+- **计算预算**。首期建议 `ε = 0.1` 逻辑像素、最大深度 12。加载时按允许的最大单步位移、支点到场地最远角的距离和转角估算最坏误差，超过预算的配置须降低转速或提高经测试的细分预算。禁止静默退回只测端点。移动支点、变宽或曲线轨迹需单独验证。
+
+### 8.3 同 tick 多次接触
 
 碰撞查询先收集全部接触，再修改生命值。`TargetCircle` 包含 `id`、`team`、`prev_center`、`center` 和 `radius`。`DamageEvent` 携带 `source_attack_id`、`target_id`、`team`、`base_damage`、`tick` 和 `tags`。
 
-1. 对有效敌对目标记录几何接触。每个攻击与目标组合在同一 tick 最多产生一次候选伤害，多个扫掠子区间合并去重。攻击冷却期间的接触仍会取消该次躲避资格。
-2. 通过攻击冷却检查的接触按 `(target_id, source_attack_id)` 升序处理。使用本局分配的稳定 ID，避免依赖节点顺序。每次候选计入 `contact_count`，并将该攻击对该目标的下次可判伤时间设为 `tick + hit_interval_ticks`，即使本次被挡也消耗间隔。
-3. 依次检查目标无敌、格挡、护盾和减伤。完全抵消计入 `blocked_count`。实际扣血量以剩余生命为上限，只有扣血才累计 `damage_taken`、`hit_count` 并写入 `actor_hit` 事件。目标生命归零后忽略对该目标的后续伤害，其他目标照常结算。
-4. **首期默认 `invulnerability_ticks = 0`**，不同攻击可在同一 tick 分别扣血。以后启用时，首次实际扣血立即设置 `invulnerable_until = tick + N`，后续事件在 `tick < invulnerable_until` 时被挡。该计时属于目标，独立于每条攻击的命中间隔。
+1. **按攻击与目标去重**。同一对在一个 tick 的多个扫掠子区间只产生一条接触。任何有效几何接触都会取消该攻击的躲避资格，包括冷却或无敌期间的接触。非伤害交互单独处理。
+2. **检查每条攻击的命中间隔**。按稳定 `(target_id, source_attack_id)` 顺序遍历，通过检查才累计 `contact_count` 并写入 `next_hit_tick = tick + hit_interval_ticks`。即使被挡或未被选中也消耗本次间隔。
+3. **按目标选择最高有效伤害**。先检查无敌，以同一份受击前状态评估格挡、护盾和减伤，完全抵消计入 `blocked_count`。其余候选取减伤后最高值。等伤时以最小 `source_attack_id` 定位伤害来源。比较过程不重复消耗护盾等资源，未选中本身不算格挡。
+4. **每个目标只提交一次扣血**。实际伤害不超过剩余生命。发生扣血时累计 `damage_taken` 和 `hit_count`，写入一次 `actor_hit`，立即设置 `invulnerable_until = tick + N`。玩家默认无敌 **0.5 秒（60 tick）**，在 `tick < invulnerable_until` 时免疫后续伤害。攻击间隔和玩家无敌独立计时。
 
-例如在测试中让三条激光于第 100 tick 同时命中血量充足的玩家。默认可扣血三次。若设 `N = 12`，则按稳定顺序仅第一条实际扣血，另外两条被挡，第 112 tick 起恢复受击。三条攻击均不计为成功躲避。
+例如第 100 tick 同时受到 10、30、80 点有效伤害，生命充足时只扣 80 点，第 160 tick 恢复受击资格。常见的等伤攻击重叠时也只扣一次，三条攻击均失去躲避资格。
 
-### 5.4 攻击定义与运行时实例
+## 9. Attack 攻击系统
+
+### 9.1 配置与实例
 
 `AttackRequest` 引用只读 `AttackDefinition`，附带本次生成的起始位置、方向和随机参数。`AttackManager` 为每次生成创建独立 `AttackInstance`，保存 ID、阶段计时、起止姿态、接触标记与各目标的冷却。复用定义的攻击互不修改运行状态。
 
@@ -251,11 +230,12 @@ var actions: int = 0                 # 位掩码：预留冲刺、反击、技�
 | `warning_motion` / `impact_motion` | 分别按预警和爆发阶段的局部时间求姿态 | 预警静止，爆发绕固定支点旋转 |
 | `timeline` | 六阶段的时长与切换 | 预警 240 tick，爆发 60 tick |
 | `hit_policy` | 判定窗口和同目标命中间隔 | 连续扫掠，间隔 60 tick |
-| `visual_style` | 颜色、描边与材质引用，仅供视图消费 | 预警半透明，爆发高亮 |
+| `effect` | 接触后产生的效果 | 首期为伤害，未来可扩展占点、吸收等交互 |
+| `visual_style` | 只读样式标识，由表现层解析 | 半透明预警、激光高亮、圆外镂空 |
 
 预警运动支持多段 `Hold` 和 `Move`。按初始姿态、已完成段总位移与当前段进度直接求值。停顿保持预警终点，爆发从该姿态开始，收尾保持爆发终点。首期只开放已有碰撞实现的组合，加载时对不支持的组合明确报错。
 
-**生命周期**
+### 9.2 生命周期与判伤窗口
 
 ```text
 Waiting (不可见延迟, >=0 tick)
@@ -266,212 +246,290 @@ Waiting (不可见延迟, >=0 tick)
   → Finished (待回收)
 ```
 
-零时长阶段直接跳过。每个攻击首次进入 `Impact` 时计入一次 `resolved_attacks`。只有完成整个判定窗口且从未接触玩家才计入 `dodged_attacks`。被提前清场或终局截断的未完成窗口不补记躲避。
+零时长阶段直接跳过。每个针对玩家的攻击首次进入 `Impact` 时计入一次 `resolved_attacks`。只有完成整个判定窗口且从未接触玩家才计入 `dodged_attacks`。被提前清场或终局截断的未完成窗口不补记躲避。
 
 | 判伤策略 | 支持范围 | 判定窗口 |
 | --- | --- | --- |
-| `SINGLE_ON_IMPACT` | 半平面、圆内或圆外爆炸、定格激光 | 仅在爆发首 tick 以玩家移动后的圆和爆发起始姿态判定一次，当步结算躲避。之后只保留高亮 |
+| `SINGLE_ON_IMPACT` | 半平面、圆内外爆炸、定格激光 | 仅在爆发首 tick 以移动后的玩家圆和爆发起始姿态判定，随即结算躲避并转入视觉消散 |
 | `CONTINUOUS_SWEEP` | 静止、匀速平移或固定支点匀速旋转的无限激光 | 第 k 个爆发 tick 检查局部时间 [k−1, k]，包括两端。最后一个区间判完即结算躲避，即使收尾为零也执行 |
 
-### 5.5 几何原语体系（首期实装 + 长期扩展预留）
+`Recovery` 只承担无伤害收尾，默认不阻塞新招式。攻击仍在消散和招式仍有未完成判定是两个独立条件。需要额外节奏间隔时由 Boss 或 Pattern 显式等待。
 
-首期实装前 3 类基础几何（覆盖 4 种攻击玩法），每类形状对应独立的碰撞函数与模块化 `AttackView` 表现组件：
+### 9.3 扩展方向
 
-| 原语类型 (`ShapeType`) | 首期状态 | 核心几何参数 | 说明 |
-| --- | --- | --- | --- |
-| `HALF_PLANE` (`0`) | **首期实装** | 归一化直线 $(a,b,c)$ + 正负侧 `side ∈ {+1, -1}` | 半屏 / 斜切场地封锁 |
-| `CIRCLE` (`1`) | **首期实装** | 圆心 $(cx, cy)$、半径 $R$ + 内外反转 `invert ∈ {+1, -1}` | `invert = -1` 即**圈外危险（安全圆）**（要求主角整个圆完全落入安全圆内才免伤）；`invert = +1` 即未来常用的**圆形爆炸** |
-| `INFINITE_LINE` (`2`) | **首期实装** | 归一化直线 $(a,b,c)$、完整宽度 $W$，支点和角速度由运动配置提供 | 静态平移激光与持续旋转激光在表现侧共用同一类长条光束 `BeamAttackView` |
-| `BOX_BEAM` (`3`) | 预留扩展 | 中心 $(cx, cy)$、朝向 $(\cos\theta, \sin\theta)$、半长、半宽 | 有限长度激光、矩形砸地、冲锋路径 |
-| `RING` (`4`) | 预留扩展 | 圆心 $(cx, cy)$、外半径 $R_{out}$、内半径 $R_{in}$ | 扩散震荡波、环形安全带 |
-| `SECTOR` (`5`) | 预留扩展 | 顶点 $(cx, cy)$、朝向角、半径 $R$、张角 $\alpha$ | Boss 扇形顺劈、锥形吐息 |
+- 首期用独立实例处理复杂几何机制。传统密集弹幕出现后再实现 `ProjectileSystem`，可采用紧凑数组与批量绘制，向同一内核提交接触记录。
+- 追踪、锁定与条件引爆等动态行为使用独立运行逻辑。新增运动模型同时定义其碰撞算法和允许的参数范围。
+- 后续衍生攻击只提交请求，不能在迭代中直接修改容器。正常完成和强制清除有不同结束原因。强制清除默认取消同组待生成请求，避免清场后重新生成攻击。
 
-### 5.6 连续碰撞与精度边界
+## 10. Pattern 组合招式系统
 
-首期使用 `Vector2` 和标量运算。`ImplicitLine` 保存归一化直线系数，`BattleGeometry` 提供纯函数判定。拒绝零法向量。先在默认场地验证边界误差，发现精度不足后再局部提高精度。危险带外缘相切算接触，安全圆内切视为完全包含。
+一个 Pattern 可以在不同时间生成多条攻击，读取玩家位置，维护局部变量，并与其他招式并行。首期用 GDScript 表达规则，`.tres` 保存可调参数。
 
-**玩家与激光共用一个时间参数**。设 `u ∈ [0, 1]`，玩家圆心沿 `p(u) = p0 + u·(p1 − p0)` 移动，判定距离 `h = W/2 + 玩家半径`。连续判定要求存在同一时刻使圆心到激光中心线的距离不超过 `h`。
+| 层次 | CrossSpin 示例 | 职责 |
+| --- | --- | --- |
+| 只读参数 | `cross_spin.tres` | 圆半径、激光宽度、支点、角速度、时序和样式 |
+| 招式脚本 | `cross_spin.gd` | 校验配置、选支点、决定旋向、生成攻击请求 |
+| 运行时实例 | 每次调用独立创建 | `pattern_id`、局部 tick、专属随机流、选中的参数和完成状态 |
 
-- **静止或匀速平移**。法向不变，计算两端相对各自时刻中心线的有符号距离 `d0`、`d1`。区间 `[min(d0,d1), max(d0,d1)]` 与 `[−h,h]` 相交即命中，可检测单步穿越。
-- **固定支点旋转**。支点为 `q`，单位法向为 `n(u)`，角度取 `θ0 + u·Δθ`。保留带符号的实际转角 `Δθ`（弧度），不从两端直线反推最短转角。判定函数为 `f(u) = abs(n(u) · (p(u) − q))`。CrossSpin 每步转 1.5°，60 步累计 90°。
-- **旋转区间细分**。取变化率上界 `L = length(p1 − p0) + abs(Δθ) · max(length(p0 − q), length(p1 − q))`。对子区间 `[a,b]` 取中点 `m` 和误差界 `E = L·(b−a)/2`。任一端点或中点满足 `f ≤ h` 即命中。若 `f(m) − E > h` 则整段安全，否则按时间顺序二分。仍不确定且 `E ≤ ε` 时保守计为接触，允许最多 `ε` 的距离误差。
-- **计算预算**。首期建议 `ε = 0.1` 逻辑像素、最大深度 12。加载时按允许的最大单步位移、支点到场地最远角的距离和转角估算最坏误差，超过预算的配置须降低转速或提高经测试的细分预算。禁止静默退回只测端点。移动支点、变宽或曲线轨迹需单独验证。
+### 10.1 三种等待条件
 
+```text
+EXECUTING  正在执行招式逻辑，后面可能继续出招
+    ↓ 逻辑发完最后一批请求
+DRAINING   仍有待生效攻击、有效判定或消散残影
+    ↓ 所属实例全部退出
+COMPLETED  可以回收招式实例
+```
 
----
+调用方可以等到出招完毕、机制结束或完全回收。**默认等到机制结束**，即招式已发完请求，且没有待生效、仍在判定或能继续衍生危险的内容。此时仅剩残影也能开始下一招。若完成时没有残留，可直接进入 `COMPLETED`。并行时间轴各自持有招式句柄，避免长驻地火阻塞其他招式。
 
-## 6. Boss 决策架构与独立状态机
+### 10.2 归属与清场
 
-### 6.1 `BossBase` 接口（支持重叠时间轴与阶段切换）
+- 每条攻击记录 `attack_id`、`pattern_id`、可选 `source_entity_id` 和 `parent_attack_id`。子攻击继承招式归属，便于调试、统计和按组取消。
+- 清场按目标招式或分组执行，先取消待生成内容，再移除已有实例，通知对应运行时。不得为未完成的判定窗口补记成功躲避。
+- 组合招式嵌套留作 P1 候选。若启用，需拒绝循环引用并限制嵌套深度。首期 CrossSpin 只生成基础攻击，暂不实现通用编排器。
 
-`BattleSimulation` 在每个未终局的逻辑 tick 调用一次 `BossController.tick(context)`。每个 Boss 自行决定状态机、阶段结构与出招节奏。公共接口只约定输入和输出，首期不引入统一的招式编排层。
+## 11. Boss 决策系统
 
-| 接口 | 职责说明 |
+### 11.1 单一遭遇决策入口
+
+`BattleSimulation` 每个未终局 tick 调用一次 `BossController.tick(context)`。各 Boss 自由组合阶段、时间轴、随机选择和动态决策。多个敌人可由同一控制器内部的子逻辑协调。
+
+| 接口 | 职责 |
 | --- | --- |
-| `configure(context: BattleContext, definition: BossDefinition, boss_rng: RandomNumberGenerator)` | 注入场地、该 Boss 的静态配置和专属随机流 |
-| `reset()` | 清空该 Boss 的私有状态与波次计时，随机流由内核在开局时统一初始化 |
-| `tick(context: BattleContext) -> BossStepOutput` | 每逻辑 tick 调用一次，读取只读战场快照，返回本帧要生成的 `Array[AttackRequest]` 及可选的清场指令（如 `clear_existing: bool`） |
+| `configure(context, definition, boss_rng)` | 注入只读场地、Boss 定义与专属随机流 |
+| `reset()` | 清空私有阶段与计时，开局随机流由内核初始化 |
+| `tick(context) -> BossStepOutput` | 返回启动招式、清场、转场或自毁请求 |
 
-`BattleContext` 提供只读快照：`tick`、`arena_size`、`player_pos`、`active_attack_count`、`boss_hp_ratio`。
-- 对简单循环型 Boss（如首期 `CrossSpin`），`tick()` 只需在 `context.active_attack_count == 0` 时吐出一组招式，几行代码即可实现；
-- 对后续复杂多阶段 Boss，内部可用状态机 + Tick 时间轴表自由实现**前一波旋转激光尚未结束时提前刷出下一波安全圆预警**、**追踪玩家当前坐标瞄准**、以及**半血转阶段瞬间清空场上残余预警**，核心战斗主循环无需任何改动。
+`BattleContext` 包含 `tick`、`arena_size`、`player_pos`、`boss_hp_ratio`、相关 Pattern 的状态和必要的实体查询。全场 `active_attack_count` 只适合统计。转阶段通常等待本轮机制结束，也允许立即清场、选择性保留或直接重叠下一阶段。
 
-### 6.2 首期验证 Boss：`CrossSpin` 参数规范
+### 11.2 演示流程
 
-以放大后的标准场地尺寸 **`1600×800`**（中心 `(800, 400)`，短边 $L = 800$）为基准：
+`DemoBoss` 按有限列表依次执行招式，首期列表只含 `CrossSpin`。最后一招的机制结束后返回 `request_self_destruct`，由内核处理 Boss 死亡与胜负。玩家若在最后一次扫掠中死亡，直接判负。后续加入主动攻击时可更换 Boss 决策，无需修改主循环。
 
-- **中心安全圆**：圆心固定 `(800, 400)`，半径 $0.34 L = 272$，`CIRCLE`（`invert = -1`），单次爆发结算。
-- **四候选旋转支点**：相对场地中心横纵各偏移 $\pm 0.25 L$（`200`），四角坐标恰好为规整整数 `(600, 200)`、`(1000, 200)`、`(600, 600)`、`(1000, 600)`，编号 `0`（左上）、`1`（右上）、`2`（左下）、`3`（右下）。
-- **相邻配对约束**：每波从 `[(0,1), (0,2), (1,3), (2,3)]` 四组共行或共列的相邻支点中等概率随机抽取一组（严格排除对角线组合）。
-- **双旋转激光**：两个选中支点各生成一条旋转激光（随场地放大，完整宽度建议设为 `40`~`48`，与主角半径/移速在 `.tres` 配置中配套调优），初始直线连接“该支点”与“场地中心”；随后绕各自支点独立随机以 $+180^\circ/\text{s}$ 或 $-180^\circ/\text{s}$（内部统一用弧度 $\pm \pi\ \text{rad/s}$）旋转。
-- **同步时序**：首波带 `0.75s`（`90 tick`）不可见启动等待；三者同步预警 `2.0s`（`240 tick`），停顿 `0 tick`，同时进入 `0.5s`（`60 tick`）`Impact`（安全圆在第 1 tick 单次结算并保持高亮 `60 tick`；双激光在 `60 tick` 内连续扫过 $90^\circ$，同目标重复受击间隔 `0.5s = 60 tick`），随后同步经历 `0.75s`（`90 tick`）`Recovery` 后结束并触发下一波。
+### 11.3 CrossSpin 参数与时间表
 
----
+标准场地为 **`1600×800`**，中心位于 `(800, 400)`，短边 $L = 800$。
 
-## 7. 模块化半透明图层渲染与表现层架构
+- **中心安全圆**的圆心固定在 `(800, 400)`，半径 $0.34 L = 272$，`CIRCLE`（`invert = -1`），单次爆发结算。
+- **四个候选旋转支点**相对场地中心横纵各偏移 $\pm 0.25 L$（`200`），坐标为 `(600, 200)`、`(1000, 200)`、`(600, 600)`、`(1000, 600)`，编号 `0`（左上）、`1`（右上）、`2`（左下）、`3`（右下）。
+- 每波只选**相邻支点**，从 `[(0,1), (0,2), (1,3), (2,3)]` 四组共行或共列的相邻支点中等概率随机抽取一组（严格排除对角线组合）。
+- 两个选中支点各生成**一条旋转激光**（完整宽度建议设为 `40`～`48`，与主角半径/移速在 `.tres` 配置中配套调优），初始直线连接该支点与场地中心。两条激光独立随机选择旋向，绕各自支点以 $+180^\circ/\text{s}$ 或 $-180^\circ/\text{s}$（内部统一用弧度 $\pm \pi\ \text{rad/s}$）旋转。
 
-### 7.1 核心机制：独立半透明图层叠加 + 硬件场地裁剪
+以首波开始为第 1 tick，以下区间两端均包含，实际持续时间按 120 Hz 计算。
 
-每条可见攻击使用独立的半透明 `AttackView`（`CanvasItem`），按当前阶段挂入预警层或爆发层。
-
-1. **硬件 Alpha 混合自然叠深与多色兼容**：
-   - 填充使用较低透明度系数，轮廓使用较高透明度系数。多条预警重叠时通过 Alpha 混合自然叠深。可承载的攻击数量以目标设备实测为准。
-   - **原生支持异色机制混融**：不同招式可自由指定不同配色（如常规危险红、不可闪避机制紫、格挡/分摊机制黄），重叠处由 GPU 自动完成色彩混合，无需修改任何底层合成公式。
-2. **`ArenaClipSurface` 场地裁剪（`CLIP_CHILDREN_AND_DRAW`）**
-   - `ArenaClipSurface`（尺寸等于 `arena_size` 的底色 `ColorRect`）开启 Godot 4 原生 `clip_children = CanvasItem.CLIP_CHILDREN_AND_DRAW`。
-   - 两层攻击视图共用场地裁剪边界。旋转或平移时更新视图变换，按 `arena_size` 计算覆盖范围，避免在场地墙壁处绘制多余的闭合描边。
-3. **完全满足开闭原则与后期特效升级**：
-   - 各形状的渲染彼此解耦。未来某个特定 Boss 招式想挂载滚动纹理激光（`Line2D`）、受击火花粒子（`GPUParticles2D`）、充能扫光动画或 `BLEND_MODE_ADD` 发光材质，只需为该招式配置专属 `AttackView` 场景，其余通用几何视图零改动。
-
-### 7.2 各几何原语的轻量渲染实现
-
-按形状特性选择最轻量的绘制手段，只在真正需要镂空或曲线抗锯齿的地方使用十几行的单形状局部 Shader：
-
-| 视图组件 | 适用原语 | 渲染实现方式 | Shader 需求 |
+| 局部 tick | 时长 | 安全圆 | 双激光 |
 | --- | --- | --- | --- |
-| `BeamAttackView` | 静态直线激光、旋转激光、矩形束 | 以直线锚点（或旋转支点）为 `position`、切线角为 `rotation`，通过 `_draw()` 绘制跨越两倍场地对角线长度（`> 3600 px`）的半透明填充矩形及上下两条高亮平行边线，由 `ArenaClipSurface` 自动裁切至场地边界 | **无需自定义 Shader**（后期需要渐变光芯时可按需挂简单光束材质） |
-| `HalfPlaneAttackView` | 半平面封锁 | 以分界线锚点与法线方向设定 `position` / `rotation`，向危险侧绘制覆盖全场的半透明大矩形，并沿分界线绘制一条高亮警戒线 | **无需自定义 Shader** |
-| `CircleAttackView` | 圈外危险（安全圆镂空）、圆内爆炸、圆环 | 挂载覆盖场地的 `ColorRect` + 极简 `circle_danger.gdshader`。对安全圆（`invert = -1`），圆内区域输出 `COLOR.a = 0.0`（**完全透明，绝不遮挡穿过安全圆的其他激光图层**），圆外输出半透明填充色，并在 `abs(d - R) <= border_width` 处用 `fwidth` / `smoothstep` 绘制丝滑抗锯齿圆环边线 | **极简局部 Shader**（每个视图独立设置圆心、半径与内外模式） |
-| `SectorAttackView`（预留） | 扇形 / 锥形 | 局部包围盒矩形 + 极简角度/半径局部 SDF Shader，天然消除多边形拼扇形的锯齿与半透明三角面重叠伪影 | 极简局部 Shader |
+| 1～90 | 0.75 秒 | 首波不可见等待 | 同步等待 |
+| 91～330 | 2.0 秒 | 圆外预警 | 预警并指示旋向，Pause 为 0 |
+| 331 | 爆发第 1 步 | 移动后判一次，随即降低亮度 | 开始扫掠，检查第一个区间 |
+| 332～390 | 爆发余下 59 步 | 无伤害残影 | 连续判定至第 60 步，累计旋转 90° |
+| 391～480 | 最多 0.75 秒 | 消散或隐藏 | 无伤害收尾，允许下一招开始 |
 
-- **复合单招防自叠深技巧（按需启用）**：若未来某**单次**攻击自身由多个交叉子图形拼接而成（例如单发“十字架形炸弹”），不希望十字中心自己跟自己叠深一层，只需将该 `AttackView` 根节点设为 Godot 4 原生的 **`CanvasGroup`**，引擎会先将其内部子图形合并为单层透明度，再与场上其他独立攻击叠加。
+三者配置中的 Impact 均为 0.5 秒，激光对同一目标的重复命中间隔为 0.5 秒。示例中第 390 步后即可判定机制结束。若此时演示已终局，最终快照定格，无需再模拟剩余收尾。
 
-### 7.3 双层级隔离、视图同步与配色可读性
+## 12. 渲染与视觉表现
 
-1. **`WarningLayer` 与 `ImpactLayer` 严格分层**：
-   - 处于 `Telegraph` / `Pause` 的视图挂在 `WarningLayer`；一旦切入 `Impact` / `Recovery`，立即移至上层 `ImpactLayer`。
-   - **透明度梯度规范**：为保证 1~4+ 层半透明预警叠加时每一层都有清晰区分度，且绝不与已爆发攻击混淆，默认 `AttackVisualStyle` 遵循**“低填充 Alpha + 高描边 Alpha + 爆发高对比”**原则：
-     - 预警填充色：建议 `alpha ≈ 0.24 ~ 0.30`（1 层 `26%` → 2 层 `45%` → 3 层 `59%` → 4 层 `70%`，层次分明）；
-     - 预警边界线：建议 `alpha ≈ 0.80 ~ 0.90`（重叠区域内各招式的切割边界依然锐利可读）；
-     - 爆发层（`Impact`）：高亮度饱和色（`alpha ≈ 0.90 ~ 1.0`，可选内层亮白光芯或 `BLEND_MODE_ADD` 辉光）；进入 `Recovery` 收尾阶段时直接随阶段进度平滑衰减视图 `modulate.a` 至 `0.0`，自然消散。
-2. **按快照同步视图**
-   - `AttackViewDirector` 维护 `attack_id → AttackView` 映射。每次提交快照时为新增攻击创建视图，更新已有视图的姿态、层级和 `phase_progress`，释放已经消失的视图。材质动画由快照进度驱动，禁用 `TIME`。
-   - 首期直接创建和释放节点。若分析显示节点创建与销毁导致帧耗时尖峰，再按视图类型引入对象池。若瓶颈来自大面积透明叠加，优先减少像素覆盖和重复绘制。
+### 12.1 视口与场地
 
-### 7.4 辅助指示绘制与离散表现信号
+首期沿用 Forward+。基准视口 `1920×1080`，拉伸模式 `canvas_items` 与 `expand`。默认场地 `1600×800`，左上角为原点。基准下左右各留 160 px、上下各留 140 px。窗口变化时等比缩放并居中 Arena，逻辑坐标、受击圆和扫掠计算保持不变。
 
-- **`Indicators`** 在危险层之上、主角之下绘制箭头和旋转方向。预警停留时指向下一段有效移动，直线忽略切向平移，末段停留隐藏箭头。`F1` 显示玩家轨迹、激光起止姿态和命中子区间，便于排查擦边判定。
-- **离散表现信号（供音效、震屏、粒子特效订阅）**：
-  - `attack_impacted(attack_id: int, shape_type: int)`：单条攻击切入爆发瞬间（触发激光发射音效、轻微震屏）
-  - `actor_hit(damage_event: DamageEvent, actual_damage: int)`：角色受击（触发受击音效、顿帧、闪白、血条抖动）
-  - `wave_spawned(batch_count: int)`：Boss 新一批攻击入场
+```text
+Battle (Node2D)
+├─ Arena
+│  ├─ ArenaClipSurface         ColorRect，统一裁剪边界
+│  │  ├─ BackgroundView        占位贴图，支持缩放、亮度与纯色回退
+│  │  ├─ ResidualLayer         已失效的残影
+│  │  ├─ WarningLayer          Telegraph / Pause
+│  │  └─ ActiveLayer           当前可交互或判伤的区域
+│  ├─ ArenaBorder              独立场地边框
+│  ├─ Entities                 后续场内实体
+│  ├─ Indicators               移动箭头、旋转支点和调试框
+│  └─ PlayerView               玩家、判定核心与受击反馈
+├─ BattleHUD (CanvasLayer)
+├─ InputCollector
+└─ AttackViewDirector
+```
 
----
+优先验证 `clip_children = CLIP_CHILDREN_AND_DRAW`。裁剪边界只作用于场地内容，避免墙边多余的闭合描边。复合单次判定若需要消除自身叠深，先验证专用 Shader 或几何合并，避免依赖未经验证的嵌套裁剪与 CanvasGroup 组合。
 
-## 8. 目标目录结构
+### 12.2 排序与可读性
+
+**暂定三层，同层后生成的攻击在上。** 瞬时攻击结算后可在 Impact 内提前转入残影层，持续激光保持高亮至最后一个有效区间。逻辑阶段与视觉层级各自维护。
+
+在 `RenderSandbox` 用同一场景比较三种绘制策略。让一条持续激光、一片消散残影和最新预警交叉，观察玩家能否同时看清有效边界与下一步运动。
+
+| 方案 | 从下到上的顺序 | 观察重点 |
+| --- | --- | --- |
+| 仅按有效性分层 | 残影、预警、有效攻击，同层维持入层顺序 | 阶段变化是否遮挡新预警 |
+| 全局按生成时间 | 旧攻击到新攻击 | 新预警或残影是否盖住仍有效的攻击 |
+| 分层后按生成时间 | 先按有效性，同层按原始生成 ID 排序 | 同一攻击切换阶段后能否保持可预测的遮挡关系 |
+
+- 允许异色自然 Alpha 混合。预警填充初值 0.24～0.30，描边 0.80～0.90，爆发高亮 0.90～1.0。填充 0.26 时，1～4 层覆盖的合成不透明度约为 26%、45%、59%、70%。优先看清每条独立边界和运动，叠深不表示伤害倍率。
+- 真实判定几何决定可辨认边界。安全圆内部透明，圆周描边与向内提示只说明该机制的要求。圆内的其他激光仍然危险。
+- 预警时标记下一段有效移动和旋转方向，直线忽略切向平移。无后续运动时隐藏箭头。首期暂不做倒计时或预警进度动画。
+
+### 12.3 几何视图与样式
+
+| 视图 | 首期绘制方式 |
+| --- | --- |
+| `BeamAttackView` | 以支点或直线锚点定位，沿切线旋转。`_draw()` 画半透明长条及两侧边线。按锚点到场地最远角估算覆盖长度，默认场内支点可用两倍场地对角线加余量（约 3600 px） |
+| `HalfPlaneAttackView` | 按分界线与法向定位，危险侧用覆盖全场的矩形，边界只画一条警戒线 |
+| `CircleAttackView` | 场地大小的 ColorRect 配合 `circle_danger.gdshader`。每实例设置圆心、半径与内外模式。安全圆内部 `COLOR.a = 0.0`，外侧半透明，边界用 `abs(d - R)`、`fwidth` 与 `smoothstep` 抗锯齿 |
+| `SectorAttackView`（P1） | 局部包围盒与角度、半径距离函数，避免扇形拼接重复覆盖 |
+
+`AttackViewDirector` 维护 `attack_id → AttackView`，按快照创建、更新、换层与释放视图。样式由 `AttackVisualStyle` 选择，允许后续替换为专属场景。动画由模拟进度驱动，避免依赖 Shader `TIME`。默认直接创建和释放，实测后再决定是否池化。
+
+### 12.4 瞬时反馈
+
+`attack_impacted` 记录 tick、攻击 ID、爆发时的位置、几何尺寸、方向和样式标识。实例被回收后仍能播放短促反馈，不能补做判定。`actor_hit` 包含来源与实际伤害，`wave_spawned` 可合并同批生成提示。受击闪白、音效和轻微震屏只影响表现，不冻结逻辑。
+
+## 13. PatternLab 招式实验场
+
+`tools/pattern_lab/pattern_lab.tscn` 可直接 F6 启动。左侧选择已有招式，中央展示实际场地，右侧编辑带中文说明的参数，底部控制时间。首期只编辑既有模板，新增招式由开发者编写脚本和资源。
+
+1. 从 `ContentCatalog` 选中招式，复制一份可编辑参数，隔离共享资源。时间栏输入秒，旁边显示换算后的 tick。
+2. 用独立的预览入口启动同一战斗内核和视图，允许指定种子、播放、暂停、重置、倍速和单 tick 前进。
+3. 跳转时从初始状态重建，复用相同参数、种子和目标 tick 前的输入重新模拟。跳转期间抑制历史音效与震屏，只呈现目标状态。
+4. 修改后校验参数并重建预览，显式保存才写回资源。拖拽形状与旋转支点留待后续。首期不做从零搭建招式的可视化编辑器。
+
+## 14. 输入与战斗流程
+
+### 14.1 输入帧
+
+```gdscript
+class_name PlayerInputFrame
+extends RefCounted
+
+var move_dir: Vector2 = Vector2.ZERO # 已做 length <= 1 归一化，防止斜向超速
+var is_slow: bool = false            # 精细慢速移动
+var actions: int = 0                 # 位掩码：预留主动攻击和技能
+```
+
+`InputCollector` 使用 InputMap 统一键盘和手柄。移动向量限制长度，保留摇杆幅度。输入直接控制速度，松开即停。按住 Shift 或对应手柄键精细移动。首期没有冲刺、翻滚与惯性。回放、实验场和测试直接提供输入帧。
+
+### 14.2 实时菜单、失焦与重开
+
+| 场景 | 行为 |
+| --- | --- |
+| Esc 打开实时菜单 | GlobalOverlay 展开，模拟与判伤继续，保留移动，屏蔽攻击和技能。菜单提供音量、放弃或退出，练习额外提供重开 |
+| 手柄操作菜单 | 移动与导航分开绑定，例如左摇杆移动、方向键导航，避免同一次输入同时触发两种操作 |
+| 失焦、切屏、最小化 | 正式战斗不主动暂停，输入归零，恢复焦点后重新采样。显式提示玩家后台仍可能受伤。开发实验场可自动暂停 |
+| 卡顿或系统挂起 | 每帧最多追赶 24 个固定步，允许游戏时间落后。禁止扩大步长跨过判定或按挂起时长补扣血 |
+| 菜单中发生终局 | 终局优先，自动关闭实时菜单，保留已修改的音量，冻结最终画面并展示结果 |
+| 正式挑战 | 战斗和结算均无一键重开。死亡判负，后续冒险处理由 Meta 决定 |
+| 练习挑战 | 战斗中长按 R 或手柄对应键重开，结算后可直接重开。复用种子，分配新 `battle_id`，重建 Battle |
+| 放弃或离开 | 未终局时提交相应结束原因。已结算后离开或再练习不改变原结果 |
+
+正式战斗禁用冻结式暂停。结算定格、开发单步和 PatternLab 时间控制分别由终局状态或工具入口管理。
+
+## 15. 调试与回放
+
+### 15.1 统一调试面板
+
+| 范围 | 能力 |
+| --- | --- |
+| 正式版诊断，默认关闭 | FPS、帧耗时、当前 tick、攻击与 Pattern 数量、种子、碰撞框、攻击 ID、诊断日志导出 |
+| 仅开发模式 | 玩家轨迹、激光起止姿态、命中子区间、冻结和单步。未来按需开放修改属性与指定 Boss 阶段 |
+| 独立工具 | PatternLab 调参、RenderSandbox 排序和负载对比、无头逻辑检查 |
+
+首期先做基础统计、碰撞框与攻击 ID，其他诊断按需补齐。正式版显示诊断不会开启调试冻结、改写输入或修改属性。独立工具与测试场景无需进入正式游戏流程。
+
+### 15.2 开发复现
+
+`ReplayData` 可记录版本、实际逻辑配置、种子、每个 tick 送入 `step` 的输入、结束 tick 与结束原因。包含失焦归零结果及放弃、重开的发生边界。配置比对排除流水号和纯视觉设置。
+
+按需复现时启动全新内核并顺序注入输入，版本或配置不匹配时提示无法验证。记录用于定位问题和实验场调试。首期不维护固定录像样本、逐步校验值或跨版本预期结果，也不提供玩家录像分享与排名验证。
+
+## 16. 工程目录与代码规范
+
+### 16.1 目标目录
 
 ```text
 res://
-├─ addons/                              本地开发期插件目录（已纳入 .gitignore，各成员独立维护版本）
-│  └─ godot_ai/                         MCP 编辑器桥接插件（导出时自动剥离运行时辅助）
+├─ addons/                          本地开发插件，按仓库忽略规则管理
 ├─ game/
-│  ├─ game.tscn / game.gd               常驻总控根场景与状态机
-│  └─ services/
-│     ├─ profile_service.gd             玩家档案与结算规则
-│     ├─ settings_service.gd            显示、音频与输入设置
-│     └─ save_service.gd                存档序列化与读写
-├─ meta/                                局外界面模块
-│  ├─ meta.tscn / meta.gd
-│  └─ screens/                          主菜单、选关、配装养成、结算面板
+│  ├─ game.tscn / game.gd           常驻根场景
+│  ├─ event_bus.gd                  应用通知
+│  ├─ services/                     设置与后续持久化服务
+│  └─ overlay/                      实时菜单、转场、结算与调试面板
+├─ meta/                            菜单、后续冒险状态与局外流程
+│  └─ screens/
 ├─ battle/
-│  ├─ battle.tscn / battle.gd           场景调度、输入与表现提交、终局通知
-│  ├─ simulation/
-│  │  ├─ battle_simulation.gd           固定步进、伤害结算与终局检查
-│  │  ├─ battle_state.gd                单局可变状态
-│  │  ├─ random_streams.gd              独立随机流派生
-│  │  ├─ battle_event.gd                有序事件
-│  │  └─ visual_snapshot.gd             只读表现数据
-│  ├─ replay/
-│  │  ├─ replay_data.gd                 配置、输入帧、终止边界与校验值
-│  │  └─ replay_recorder.gd             记录与校验
-│  ├─ data/
-│  │  ├─ battle_config.gd
-│  │  ├─ battle_context.gd
-│  │  ├─ battle_result.gd
-│  │  ├─ damage_event.gd
-│  │  ├─ player_input_frame.gd
-│  │  ├─ player_stats.gd
-│  │  └─ boss_definition.gd
-│  ├─ geometry/
-│  │  ├─ implicit_line.gd               归一化直线
-│  │  └─ battle_geometry.gd             基础几何与连续碰撞查询
-│  ├─ player/
-│  │  ├─ input_collector.gd             InputMap 采样器
-│  │  └─ player_state.gd                玩家位置、生命与无敌截止 tick
-│  ├─ entities/                         预留场地内 Boss 本体与交互机关实体
-│  ├─ attacks/
-│  │  ├─ attack_manager.gd              实例管理、接触查询与冷却
-│  │  ├─ attack_request.gd              Boss 生成请求
-│  │  ├─ attack_definition.gd           只读攻击组合配置
-│  │  ├─ attack_instance.gd             每次生成独立保存运行状态
-│  │  ├─ attack_timeline.gd             六阶段时长
-│  │  ├─ hit_policy.gd                  判定窗口与命中间隔
-│  │  ├─ shapes/                        半平面、圆、无限直线带
-│  │  └─ motions/                       静止、分段平移与定点旋转
-│  ├─ bosses/
-│  │  ├─ boss_base.gd                   逐帧 tick(context) 抽象基类
-│  │  └─ cross_spin/
-│  │     ├─ cross_spin_boss.gd          独立决策脚本
-│  │     └─ cross_spin_definition.tres
-│  └─ view/
-│     ├─ player_view.gd                 玩家绘制与受击表现
-│     ├─ attack_view_director.gd        视图映射与双层挂载
-│     ├─ views/
-│     │  ├─ attack_view_base.gd
-│     │  ├─ beam_attack_view.gd         直线与旋转激光半透明长条绘制
-│     │  ├─ half_plane_attack_view.gd   半平面半透明封锁区绘制
-│     │  └─ circle_attack_view.gd       安全圆镂空与圆形危险区视图
-│     ├─ shaders/
-│     │  └─ circle_danger.gdshader      极简圆形/圆外镂空抗锯齿局部着色器
-│     ├─ indicators.gd                  方向箭头、旋转支点/弧线与 F1 调试层
-│     ├─ attack_visual_style.gd         预警/爆发填充色、描边色与透明度 Resource
-│     └─ default_attack_style.tres
-└─ tests/                               无头确定性逻辑测试与 SubViewport 渲染一致性测试
+│  ├─ battle.tscn / battle.gd       实机调度
+│  ├─ simulation/                    内核、状态、随机流、事件、快照
+│  ├─ data/                          配置、结果、输入帧与共享数据契约
+│  ├─ geometry/                      ImplicitLine、BattleGeometry
+│  ├─ input/                         InputCollector
+│  ├─ entities/                      玩家与后续战斗实体
+│  ├─ attacks/                       实例、时间轴、命中策略、形状与运动
+│  ├─ patterns/                      组合招式运行框架
+│  ├─ bosses/                        BossBase、决策接口
+│  ├─ replay/                        开发期输入记录与复现
+│  └─ view/                          玩家、攻击视图、通用 Shader、HUD
+├─ content/
+│  ├─ content_catalog.tres           显式内容目录
+│  ├─ bosses/demo_boss/              demo_boss.gd、demo_boss.tres
+│  ├─ patterns/cross_spin/           cross_spin.gd、cross_spin.tres
+│  └─ arenas/default_arena/          场地配置与占位背景
+├─ tools/pattern_lab/                pattern_lab.tscn、参数编辑与预览
+└─ tests/
+   ├─ run_tests.gd                   轻量无头测试入口
+   └─ rendering/render_sandbox.tscn
 ```
 
-**命名空间约定**。仅跨模块公共契约类型注册全局 `class_name`。具体 Boss 决策脚本由标识映射到本地脚本并实例化，内部视图通过场景挂载或局部 `preload` 引用。
+### 16.2 内容与命名
 
----
+- 具体内容依赖框架，框架不硬编码 DemoBoss 或 CrossSpin。开发自举配置由场景入口提供，纯逻辑内核只读取注入的定义。
+- Boss 专属招式、贴图、音频和 Shader 就近放入所属目录。出现跨 Boss 复用需求后再提取通用内容。
+- `ContentCatalog` 显式维护稳定 ID 到资源的映射，例如 `boss.demo`、`pattern.cross_spin`、`arena.default`。加载时检查重复 ID、缺失引用和不支持的配置组合。首期无需自动扫描或外部插件加载。
+- 类名使用 PascalCase，目录、文件、函数、变量和信号用 snake_case，常量与枚举成员用 UPPER_SNAKE_CASE。代码标识符用英文，设计文档、复杂算法注释与编辑器参数说明用中文。
+- `class_name` 用于公共契约、常用核心类型与需要在 Inspector 创建的资源。内部辅助实现优先局部引用。攻击能力通过几何、运动、时序、策略、效果和样式组合。
 
-## 9. 分阶段落地路线与自动化验证体系
+## 17. 轻量测试与性能预算
 
-按六个可独立运行、独立验收的增量阶段推进：
+### 17.1 最小验证范围
 
-| 阶段 | 核心交付物 | 验收标准 |
-| --- | --- | --- |
-| **1. 工程基线与场景入口** | 120 Hz、1080p、InputMap、`Game`、`SceneHost`、实时菜单与 F6 自举 | 可切场、重开和退出，菜单不暂停，失焦归零，挂起后按 24 步上限追赶 |
-| **2. 独立内核与玩家移动** | `BattleSimulation`、`BattleState`、输入帧、场地缩放和伤害管线 | 不加载场景即可步进，斜向不超速，窗口缩放不影响判定，同 tick 受击顺序稳定 |
-| **3. 攻击组合与碰撞** | 三种几何、预警与爆发运动、六阶段生命周期、两种判伤策略 | 同一定义可生成独立实例，零时长阶段无空帧，扫掠与冷却通过边界测试 |
-| **4. 半透明图层与反馈** | 场地裁剪、双层视图、安全圆镂空、辅助指示 | 圆内激光可见，爆发层位于预警层上方，追赶时事件不丢失，终局显示最终状态 |
-| **5. CrossSpin 与回放** | 独立 Boss 脚本、随机流、配置与输入记录、状态校验 | 支点无对角组合，双线各转 90°，同配置同输入回放通过校验，重开生成新 `run_id` |
-| **6. 局外闭环与扩展验证** | 菜单、选关、结算、存档与第二个独立 Boss 或 HUD | 同一 `run_id` 幂等结算，回放不写进度，设置切换实时生效 |
+首期只维护一个简单的无头入口，以少量断言检查容易静默出错的规则。随模块落地就近验证，不引入测试框架或固定战斗脚本。
 
-### 9.1 回归测试与实机验证
-
-| 测试范围 | 关键用例与预期 |
+| 验证方式 | 关注点 |
 | --- | --- |
-| 无头逻辑 | 激光外缘相切命中、安全圆内切安全、单步穿越细激光命中、玩家与激光同速平移且始终分离时不命中 |
-| 旋转扫掠 | 正反转、首尾接触、在小场地（支点到最远角 200 像素、玩家静止）单步转 180° 且只在中途接触、超预算配置被拒绝。用已知接触时刻的轨迹验证，检查误差带外无误报 |
-| 伤害与终局 | 三招同时命中分别测试无敌时长 0 和 12、冷却期内不重复扣血、最后一个爆发 tick 命中、零收尾、死亡当步不再出招、最终快照先于 `finished` |
-| 回放 | 固定配置、种子和输入，改变每帧追赶步数、额外消耗表现随机数，检查状态校验值及战斗统计一致。另测主动放弃、配置不匹配和首个分歧检查点 |
-| 渲染与性能 | 用启用渲染的 `SubViewport` 抽查透明叠加、圆内镂空、裁剪和边缘误差。在导出版本测量后台步进、恢复追赶、节点创建耗时及大面积透明叠加的 GPU 耗时 |
+| 无头逻辑抽查 | 一次中途穿越激光的扫掠、重叠攻击只扣最高伤害且无敌有明确截止点、玩家死亡只结算一次 |
+| F6 Battle / F5 Game | 键盘与手柄走位、菜单与失焦、胜负定格、练习重开、正式模式禁重开 |
+| F6 PatternLab | 改参数、保存与重建、固定种子单步与跳转，确认与实战几何一致 |
+| F6 RenderSandbox | 位置和缩放、裁剪与镂空、异色叠加、三种排序、短时爆发与残影，结合实机目测 |
+
+平衡数值、招式流程与画面效果允许快速迭代。发现具体缺陷时再补针对性检查，不把某组种子下的整场轨迹、攻击序列或统计数字固化为回归基线。
+
+### 17.2 初始预算与负载
+
+Windows PC、1920×1080、Forward+。渲染最低目标 60 FPS，推荐 120 FPS。120 Hz 逻辑步间隔约 8.33 ms，常规场景模拟耗时初始目标每步 ≤ 2 ms。记录测试硬件、构建方式、分辨率与开关，这些数字待目标设备验证。
+
+| 负载 | 用途 |
+| --- | --- |
+| 10 / 50 个复杂攻击 | 基础与常规多机制场景 |
+| 100 个复杂攻击 | 检查组合机制扩展能力 |
+| 500 个复杂攻击 | 极限定位瓶颈，不作达标门槛 |
+| 1 / 2 / 4 / 8 / 16 层大面积透明覆盖 | 单独检查像素覆盖、混色、边界和 GPU 耗时 |
+| 3000 颗普通弹幕 | 推迟到独立弹幕运行方式落地后 |
+
+分开测量模拟、快照构建、视图创建与释放、绘制和透明覆盖成本。持续追赶时在开发模式告警。确认瓶颈后再考虑对象池、空间分区、MultiMesh、多线程、GDExtension 或 GPU 计算。
+
+## 18. 开发里程碑与待验证事项
+
+| 阶段 | 交付 | 进入下一阶段前确认 |
+| --- | --- | --- |
+| M0 工程基线 | Game、工程配置、目录、InputMap | F5 可启动，业务入口与本地开发插件解耦 |
+| M1 技术验证 | RenderSandbox 与小型几何样例 | 用占位形状验证裁剪、混合、重叠顺序和旋转扫掠 |
+| M2 战斗内核 | 固定步、PlayerState、输入帧 | 无场景可步进，移动不依赖显示分辨率 |
+| M3 基础攻击 | 半平面、圆、直线带、运动、生命周期与伤害 | 单次与连续判定、重叠结算和无敌生效 |
+| M4 占位表现 | 背景占位、玩家判定点、攻击视图、方向提示、基础 HUD | 视觉边界与判定一致，正式美术不阻塞开发 |
+| M5 组合招式 | Pattern 运行时、归属和等待条件 | 用最小示例模板独立执行一组攻击，残影不阻塞下一招 |
+| M6 招式实验场 | PatternLab 参数修改、预览、时间调试 | 用已有示例模板验证编辑、重置与跳转 |
+| M7 演示 Boss | DemoBoss 与 CrossSpin | 完整释放招式，正常自毁，玩家先死判负 |
+| M8 流程闭环 | 实时菜单、练习重开、终局与结果 | 独立可玩，关闭菜单与切场无重复结算 |
+| M9 综合验证 | 轻量检查、实机压测与调试面板 | 记录可读性与性能结果，明确需调整的技术选择 |
+
+**实机验证**需要关注 120 Hz 对手感与 CPU 开销的影响、旋转细分误差预算、裁剪与三种排序的可读性、背景亮度以及不同设备上的性能。验证后更新相应章节。
+
+**后续迭代**再规划正式美术、主动攻击、密集弹幕和 Meta 内部的 Roguelike 流程。整局时长、路线、奖励、永久成长、存档时点与异常恢复等待策划决定，均不阻塞本轮单场战斗原型。
